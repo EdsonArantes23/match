@@ -218,7 +218,7 @@ def render(event,source,match,test=False):
     if not re.match(r'^⚽️? (?:GOAL|PENALTY SCORED)\b',label,re.I):
         label=label.replace('⚽️','👟').replace('⚽','👟')
         info=info.replace('⚽️','').replace('⚽','')
-    return ('🧪 HISTORICAL TEST\n' if test else '')+f'{minute} — {label}\n{match}'+('\n\n'+info if info else '')+f'\n\n📡 Source: {source}'
+    return ('🧪 HISTORICAL TEST\n' if test else '')+f'{minute} — {label}'+('\n'+match if source=='Chelsea Official' or 'LINEUP' in label else '')+('\n\n'+info if info else '')+f'\n\n📡 Source: {source}'
 
 MODES={'full':'Полная','main':'Основные события','key':'Только ключевые'}
 def allowed_event(event,mode):
