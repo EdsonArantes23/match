@@ -30,7 +30,7 @@ def fot_parse(d,t):
   groups=(c.get('stats') or {}).get('Periods',{}).get(period,{}).get('stats',[])
   return '\n'.join(f"{v['title']}: {stat_value(v['title'],v['stats'][0])} – {stat_value(v['title'],v['stats'][1])}" for group in groups[:1] for v in group.get('stats',[]) if len(v.get('stats',[]))==2)
  def namescore(v): return f"{teams[0]['name']} {v[0]}–{v[1]} {teams[1]['name']}"
- running=[0,0]; lastgoal=None; ht=False; second=False; added=set()
+ post=None; running=[0,0]; lastgoal=None; ht=False; second=False; added=set()
  events=list(reversed(t.get('events',[])))
  for x in events:
   ty=x.get('type'); tm=x.get('time') or {}; txt=clean(x.get('text') or '')
@@ -40,7 +40,7 @@ def fot_parse(d,t):
   ns=[v.get('name','') for v in ps]; k=x['messageId']; low=txt.lower()
   if ty=='AS':
    if lastgoal is not None and ns and out[lastgoal][1]==m:
-    old=out[lastgoal]; out[lastgoal]=(*old[:3],old[3]+'\nAssist: '+ns[0])
+    old=out[lastgoal]; out[lastgoal]=(*old[:3],re.sub(r'(Goalscorer: [^\n]+)',lambda z:z[0]+'\nAssist: '+ns[0],old[3],count=1))
    continue
   if ty=='G':
    candidates=[v for v in facts if v.get('type')=='Goal' and ps and v.get('playerId')==ps[0].get('id') and str(v.get('time'))==main and int(v.get('overloadTime') or 0)==int(str(extra).lstrip('+') or 0)]
@@ -52,7 +52,8 @@ def fot_parse(d,t):
   if ty=='half_time summary':
    if ht: emit(k,'HT','📝 Half-time analysis',txt)
    continue
-  if ty=='post_match summary': continue
+  if ty=='post_match summary':
+   post=(k,'FT','📝 Post-match analysis','FACTS:\n'+txt); continue
   if re.match(r'^full.time:',low): continue
   if re.match(r'^half.time:',low):
    for v in facts:
@@ -67,20 +68,36 @@ def fot_parse(d,t):
   label=classify(txt) or ('💥 Woodwork' if re.search(r'hits? the (?:post|bar)|off the (?:post|bar)',low) else '🔥 Chance' if ty=='highlight' else '📝 Match commentary')
   if label in ('🏁 FULL-TIME','⏸ HALF-TIME'): label='📝 Match commentary'
   if label=='⏱️ ADDED TIME': added.add(int(main or 90))
-  if not main: m='HT' if ht else 'PRE'
+  if not main: m='HT' if ht else 'PRE'; label='📝 Half-time analysis' if ht else '📝 Pre-match analysis'
   emit(k,m,label,txt)
  if g.get('finished'):
   emit('final','FT','🏁 FULL-TIME',score+'\n'+goal_summary(out)+'\n'+stats('All'))
+ if g.get('finished') and post: out.append(post)
  return sorted(out,key=lambda v: 0 if v[1]=='PRE' else 1)
 
 def stat_value(title,v):
  return str(v)+('%' if 'possession' in title.lower() and '%' not in str(v) else '')
 def goal_summary(events):
  return '\n'.join(v[1]+' '+m.group(1) for v in events if 'GOAL FOR' in v[2] and (m:=re.search(r'Goalscorer: ([^\n]+)',v[3])))
-def classify(t):
+def classify(t,keepers=()):
  s=t.lower()
- for pat,label in [(r'full.time|game is over','🏁 FULL-TIME'),(r'half.time|end of the first half','⏸ HALF-TIME'),(r'added time|injury time.*minutes','⏱️ ADDED TIME'),(r'goal.*(?:ruled out|disallowed)','❌ GOAL DISALLOWED'),(r'\bvar\b','📺 VAR REVIEW'),(r'no penalty','🚫 NO PENALTY'),(r'woodwork|hits? the (?:post|bar)|against the (?:near |far )?post|off the (?:post|bar)','💥 Woodwork'),(r'injur|receive treatment|medical treatment|picking up a knock','🤕 Injury'),(r'\b(?:save|saved|saves|keeper.*stop|keeper.*thwart|henderson.*thwart|henderson.*prepared|henderson.*comfortable|comfortable for .*henderson|straight at henderson|straight at the keeper|couldn.t beat the keeper)\b','🧤 Save'),(r'shot.*(?:blocked|deflected)|effort.*blocked|block.*(?:shot|effort)','🛡 Blocked shot'),(r'wide|over the (?:crossbar|bar)|off target|wrong side of the post|behind the goal|missing the top corner','🎯 Shot off target'),(r'\boffside\b','🚫 Offside'),(r'free kick','👟 Free kick'),(r'\bfoul\b','⚠️ Foul'),(r'corner (?:kick|flag)|(?:take|takes|awarded|win|wins|have) (?:a |the |another )?(?:short )?corner|corner for','🚩 Corner')]:
-  if re.search(pat,s): return label
+ if re.search(r'^full.time:|game is over|final whistle|referee blows.*(?:end|full.time)',s): return '🏁 FULL-TIME'
+ if re.search(r'^half.time:|end of the first half|half.time whistle|referee.*(?:ends|end of).*first half',s): return '⏸ HALF-TIME'
+ if re.search(r'goal.*(?:ruled out|disallowed)',s): return '❌ GOAL DISALLOWED'
+ if re.search(r'no penalty|no foul|penalty.*not awarded',s): return '📺 VAR DECISION — NO PENALTY' if 'var' in s else '🚫 NO PENALTY'
+ if re.search(r'\bvar\b',s): return '📺 VAR REVIEW'
+ if re.search(r'(?:minutes?|min\.) (?:of )?(?:added|injury|stoppage) time|(?:added|injury|stoppage) time.*(?:minutes?|min\.)',s): return '⏱️ ADDED TIME'
+ if re.search(r'goal.line clearance|clear(?:s|ing|ed) (?:the ball )?off the line',s): return '🛡 Goal-line clearance'
+ if re.search(r'woodwork|hits? the (?:\w+ )?(?:post|crossbar)|against the (?:near |far )?post|off the (?:post|bar)|onto the post',s): return '💥 Woodwork'
+ if re.search(r'\binjur(?:y|ed|ies)\b|receive treatment|medical treatment|picking up a knock',re.sub(r'injury time','',s)): return '🤕 Injury'
+ if re.search(r'\b(?:save|saved|saves)\b|keeper.*(?:stop|thwart)|couldn.t beat the keeper|comfortable for .*henderson|straight at (?:henderson|the keeper)|henderson.*(?:thwart|prepared|comfortable|make the stop)',s) or any(re.search(r'\b'+re.escape(k.lower())+r'\s+(?:blocks|denies|stops)',s) for k in keepers if k): return '🧤 Save'
+ if re.search(r'shot.*(?:blocked|deflected|ready to block)|effort.*blocked|block.*(?:shot|effort)|shot.*defender.*(?:denies|body in the way)',s): return '🛡 Blocked shot'
+ if re.search(r'wide of|shot wide|heads wide|over the (?:crossbar|bar)|off target|wrong side of the post|behind the goal|missing the top corner',s): return '🎯 Shot off target'
+ if re.search(r'(?:caught|adjudged|flagged|given|called) offside|flag (?:for|is raised for) offside|signals? for offside|offside.*(?:whistle|flag)|offside!',s): return '🚫 Offside'
+ if re.search(r'ball possession.*\d+\s*:\s*\d+',s): return '📊 Ball possession'
+ if re.search(r'free kick',s): return '👟 Free kick'
+ if re.search(r'\bfoul\b',s): return '⚠️ Foul'
+ if re.search(r'corner (?:kick|flag)|(?:take|takes|awarded|win|wins|have|giving).*?\bcorner\b|corner for',s): return '🚩 Corner'
  return None
 
 def factual(t,label):
@@ -96,18 +113,32 @@ def factual(t,label):
  if a: lines.append('Added time: '+a[1]+' min')
  return '\n'.join(lines) or label
 
+def flash_name(v):
+ raw=v.get('fullName') or v.get('listName') or v.get('name') or v.get('fieldName') or ''
+ slug=(v.get('participant') or {}).get('url','')
+ m=re.fullmatch(r'(.+) ([A-Z])\.',raw)
+ if m:
+  prefix=m[1].lower().replace(' ','-')+'-'
+  if slug.startswith(prefix):
+   given=slug[len(prefix):].split('-')
+   if len(given)==1 and given[0].upper().startswith(m[2]): return given[0].title()+' '+m[1]
+ return raw
+
 def flash_parse(t,lineup=None,statistics=None,summary=''):
  out=[]; names={}; teams=[]; teamids=[]; running=[0,0]; goals=[]
  def emit(k,m,l,b): out.append((k,m,l,'FACTS:\n'+b))
  participants=(lineup or {}).get('eventParticipants',[])
+ keepers=[]
  participants=sorted(participants,key=lambda p:p.get('type',{}).get('side')!='HOME')
  for p in participants:
   team=p['name']; teams.append(team); l=p.get('lineup') or {}; players={v['id']:v for v in l.get('players',[])}
-  for k,v in players.items(): names[k]=v.get('listName') or v.get('fieldName') or k
+  for k,v in players.items(): names[k]=flash_name(v) or k
   groups={v['groupType']:v['playerIds'] for v in l.get('groups',[]) if 'groupType' in v and 'playerIds' in v}
+  for v in players.values():
+   if any(r.get('title')=='Goalkeeper' for r in v.get('playerRoles',[])): keepers.append(flash_name(v))
   def listing(ids): return '\n'.join(str(players[k].get('number',''))+' '+names[k] for k in ids if k in players)
   if len(groups.get('STARTERS',[]))==11:
-   emit('lineup-'+p['type']['side'].lower(),'PRE','📋 '+team+' — LINEUP','Formation: '+str((l.get('formation') or {}).get('name',''))+'\nManager: '+', '.join(v.get('name','') for v in (l.get('coaches') or {}).get('players',[]))+'\nStarting XI:\n'+listing(groups['STARTERS'])+'\nSubstitutes:\n'+listing(groups.get('SUBSTITUTES',[])))
+   emit('lineup-'+p['type']['side'].lower(),'PRE','📋 '+team+' — LINEUP','Formation: '+str((l.get('formation') or {}).get('name',''))+'\nManager: '+', '.join(flash_name(v) for v in (l.get('coaches') or {}).get('players',[]))+'\nStarting XI:\n'+listing(groups['STARTERS'])+'\nSubstitutes:\n'+listing(groups.get('SUBSTITUTES',[])))
  incidents={}
  for r in summary.split('~'):
   fields=[v.split('÷',1) for v in r.split('¬') if '÷' in v]; x=dict(fields); people=[]; cur=None
@@ -130,8 +161,11 @@ def flash_parse(t,lineup=None,statistics=None,summary=''):
  for r in reversed(t.split('~')):
   x=dict(v.split('÷',1) for v in r.split('¬') if '÷' in v); txt=clean(x.get('MD','')); icon=x.get('MC',''); m=x.get('MB') or 'PRE'; low=txt.lower()
   if not txt: continue
-  label={'soccer-ball':'⚽️ GOAL','y-card':'🟨 Yellow card','r-card':'🟥 Red card','substitution':'🔄 Substitution','injury':'🤕 Injury','time':'⏱️ ADDED TIME','lineup':'📋 Lineups'}.get(icon) or classify(txt) or ('🚩 Corner' if icon=='corner' else '📝 Match commentary')
-  body=txt; k=hashlib.sha256((x.get('MK','')+'|'+icon+'|'+txt).encode()).hexdigest()[:24]
+  label={'soccer-ball':'⚽️ GOAL','y-card':'🟨 Yellow card','r-card':'🟥 Red card','substitution':'🔄 Substitution','injury':'🤕 Injury','time':'⏱️ ADDED TIME','lineup':'📋 Lineups'}.get(icon) or classify(txt,keepers) or ('🚩 Corner' if icon=='corner' else '📝 Match commentary')
+  body=txt
+  if label=='📊 Ball possession' and len(teams)==2:
+   z=re.search(r'(\d+)\s*:\s*(\d+)',txt); body=f'{teams[0]} {z[1]}% – {z[2]}% {teams[1]}' if z else txt
+  k=hashlib.sha256((x.get('MK','')+'|'+icon+'|'+txt).encode()).hexdigest()[:24]
   if 'match has just started' in low: label='▶️ KICK-OFF'; body=score()
   elif 'start of the second half' in low: label='▶️ SECOND HALF'; body=score()
   elif label=='⏸ HALF-TIME': body=score()+'\n'+stats(12)

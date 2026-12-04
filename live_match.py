@@ -224,13 +224,17 @@ MODES={'full':'Полная','main':'Основные события','key':'Т�
 def allowed_event(event,mode):
     if mode=='full': return True
     title=event[2].lower()
+    if mode=='main' and title=='🚩 corner' and re.search(r'will take the corner|heading toward the corner flag|opportunity for .* to deliver the ball.*from a corner',event[3],re.I): return False
     key=('goal','penalty','red card','lineup','kick-off','half-time','half time','full-time','full time','second half','extra time','shootout','var','added time','match ends','first half','final')
     if any(v in title for v in key): return True
-    return mode=='main' and any(v in title for v in ('shot','attempt','save','corner','substitution','yellow','offside','free kick','foul','woodwork','injury','blocked','delay','resume','chance'))
+    return mode=='main' and any(v in title for v in ('shot','attempt','save','corner','substitution','yellow','offside','free kick','foul','woodwork','injury','blocked','delay','resume','chance','clearance'))
 
 class LiveMatch:
     def __init__(self,engine):
         self.e=engine; self.lock=asyncio.Lock(); self.last='Нет проверок'; self.job=None; self.wake=asyncio.Event(); self.nextcal=0; self.send_lock=asyncio.Lock(); self.next_send=0
+        self.e.run('CREATE TABLE IF NOT EXISTS test_reports(id INTEGER PRIMARY KEY, source TEXT, match TEXT, mode TEXT, started TEXT, status TEXT)')
+        self.e.run('CREATE TABLE IF NOT EXISTS test_report_messages(report_id INTEGER, seq INTEGER, body TEXT, PRIMARY KEY(report_id,seq))')
+        self.e.run("UPDATE test_reports SET status='interrupted' WHERE status='running'")
         self.e.run('CREATE TABLE IF NOT EXISTS live_fixtures(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
         self.e.run('CREATE TABLE IF NOT EXISTS live_sent(match_id TEXT,source TEXT,event_id TEXT,revision TEXT,PRIMARY KEY(match_id,source,event_id))')
         self.e.run('CREATE TABLE IF NOT EXISTS live_message_ids(match_id TEXT,event_id TEXT,message_id INTEGER,PRIMARY KEY(match_id,event_id))')
@@ -239,7 +243,7 @@ class LiveMatch:
     def set(self,k,v): self.e.run('INSERT OR REPLACE INTO settings VALUES(?,?)',('live_'+k,str(v)))
     def rows(self): return [json.loads(r[0]) for r in self.e.db.execute('SELECT payload FROM live_fixtures')]
     def menu(self):
-        pairs=[('Детализация: '+MODES.get(self.get('detail','full'),MODES['full']),'live_detail'),('Источник LIVE: '+self.get('source','Chelsea Official'),'live_pick'),('Тест FotMob — Palace','live_testfot'),('Тест Flashscore — Palace','live_testflash'),('Проверка доступа к источникам','live_probe'),('Привязать Flashscore к ближайшему матчу','live_flashid'),('Вкл/выкл LIVE','live_toggle'),('Тема LIVE','live_thread'),('Тема тестов','live_testthread'),('Обновить календарь','live_refresh'),('Ближайшие матчи','live_calendar'),('Тест Chelsea — Palace','live_test0'),('Тест Forest — Chelsea','live_test1'),('Тест Liverpool — Chelsea (пен.)','live_test2'),('Тест Wrexham — Chelsea (ДВ)','live_test3'),('Проверить ближайший матч','live_next'),('Остановить тест','live_stop'),('Интервал LIVE','live_interval')]
+        pairs=[('📥 Экспорт тестов TXT','live_exports'),('Детализация: '+MODES.get(self.get('detail','full'),MODES['full']),'live_detail'),('Источник LIVE: '+self.get('source','Chelsea Official'),'live_pick'),('Тест FotMob — Palace','live_testfot'),('Тест Flashscore — Palace','live_testflash'),('Проверка доступа к источникам','live_probe'),('Привязать Flashscore к ближайшему матчу','live_flashid'),('Вкл/выкл LIVE','live_toggle'),('Тема LIVE','live_thread'),('Тема тестов','live_testthread'),('Обновить календарь','live_refresh'),('Ближайшие матчи','live_calendar'),('Тест Chelsea — Palace','live_test0'),('Тест Forest — Chelsea','live_test1'),('Тест Liverpool — Chelsea (пен.)','live_test2'),('Тест Wrexham — Chelsea (ДВ)','live_test3'),('Проверить ближайший матч','live_next'),('Остановить тест','live_stop'),('Интервал LIVE','live_interval')]
         return InlineKeyboardMarkup([[InlineKeyboardButton(a,callback_data=b)] for a,b in pairs])
     def status(self): return f'🔵 BLUECORE Match Centre\nLIVE: {self.get("enabled","0")} | {self.get("source","Chelsea Official")}\nДетализация: {MODES.get(self.get("detail","full"),MODES["full"])}\nТема LIVE: {self.get("thread","не задана")}\nТема тестов: {self.get("testthread","не задана")}\n{self.last}'
     async def send(self,bot,thread,text):
@@ -343,16 +347,50 @@ class LiveMatch:
             source=index; archive={'name':'Chelsea vs Crystal Palace','events':json.loads(Path(__file__).with_name('reserve_archive.json').read_text())[source]}
         else: archive=json.loads(Path(__file__).with_name('archive12.json').read_text())[index]
         events=archive['events']; sent=0; mode=self.get('detail','full')
+        rid=self.e.run('INSERT INTO test_reports(source,match,mode,started,status) VALUES(?,?,?,?,?)',(source,archive['name'],mode,datetime.now(timezone.utc).isoformat(),'running')).lastrowid
+        status='completed'
         try:
             for event in events:
                 if not allowed_event(event,mode): continue
                 msg=render(event,source,archive['name'],True)
-                if msg: await self.send(bot,self.get('testthread'),msg); sent+=1
-            await reply(f'Тест завершён: {sent} сообщений')
-        except asyncio.CancelledError: raise
-        except Exception as exc: await reply('Ошибка теста: '+type(exc).__name__)
+                if msg:
+                    await self.send(bot,self.get('testthread'),msg); sent+=1
+                    self.e.run('INSERT INTO test_report_messages VALUES(?,?,?)',(rid,sent,msg[:3900]))
+        except asyncio.CancelledError:
+            status='cancelled'; raise
+        except Exception as exc:
+            status='error'; await reply('Ошибка теста: '+type(exc).__name__)
+        finally:
+            self.e.run('UPDATE test_reports SET status=? WHERE id=?',(status,rid))
+        await reply(f'Тест завершён: {sent} сообщений. TXT доступен в меню экспорта.' if status=='completed' else f'Сохранено сообщений: {sent}')
+    def report_bytes(self,rid):
+        row=self.e.db.execute('SELECT source,match,mode,started,status FROM test_reports WHERE id=?',(rid,)).fetchone()
+        messages=[r[0] for r in self.e.db.execute('SELECT body FROM test_report_messages WHERE report_id=? ORDER BY seq',(rid,))]
+        source,match,mode,started,status=row
+        text=f'BLUECORE Match Centre v1.6\nSource: {source}\nMatch: {match}\nMode: {mode}\nStarted (UTC): {started}\nStatus: {status}\nMessages: {len(messages)}\n\n'+'\n\n'+('\n\n'+'-'*50+'\n\n').join(messages)
+        return text.encode('utf-8-sig')
+    async def export_reports(self,q,c,a):
+        import io,zipfile
+        if a=='live_exports':
+            buttons=[[InlineKeyboardButton('📄 '+name,callback_data='live_report_'+str(i))] for i,name in enumerate(SOURCES)]
+            buttons += [[InlineKeyboardButton('📦 Все последние тесты ZIP',callback_data='live_report_all')],[InlineKeyboardButton('🔙 Назад',callback_data='live_back')]]
+            await q.message.reply_text('Последний тест каждого источника (включая частичный).',reply_markup=InlineKeyboardMarkup(buttons)); return
+        suffix=a.removeprefix('live_report_'); sources=SOURCES if suffix=='all' else [SOURCES[int(suffix)]] if suffix in ('0','1','2') else []
+        reports=[]
+        for source in sources:
+            row=self.e.db.execute('SELECT id FROM test_reports WHERE source=? ORDER BY id DESC LIMIT 1',(source,)).fetchone()
+            if row: reports.append((source.replace(' ','_')+'_'+str(row[0])+'.txt',self.report_bytes(row[0])))
+        if not reports: await q.message.reply_text('Нет сохранённых тестов. Запустите новый тест v1.6.'); return
+        if suffix=='all':
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+                for name,data in reports: z.writestr(name,data)
+            data=buf.getvalue(); name='BLUECORE_tests.zip'
+        else: name,data=reports[0]
+        await c.bot.send_document(chat_id=self.e.admin,document=io.BytesIO(data),filename=name)
     async def panel(self,q,c):
         a=q.data
+        if a=='live_exports' or a.startswith('live_report_'): return await self.export_reports(q,c,a)
         if a=='live_detail':
             await q.message.reply_text('Выберите детализацию LIVE и новых тестов:',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(('✓ ' if self.get('detail','full')==k else '')+v,callback_data='live_mode_'+k)] for k,v in MODES.items()])); return
         if a.startswith('live_mode_') and a[10:] in MODES:
