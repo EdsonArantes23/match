@@ -1,4 +1,5 @@
-import reserve
+import reserve, espn, espn_page
+import os
 import asyncio, json, hashlib, logging, re, time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -9,7 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import RetryAfter
 BASE='https://www.chelseafc.com/'
 CAL=BASE+'en/api/fixtures/upcoming?pageId=30EGwHPO9uwBCc75RQY6kg'
-SOURCES=('Chelsea Official','FotMob','Flashscore')
+SOURCES=('Chelsea Official','FotMob','Flashscore','ESPN')
 def fixtures(data):
     out=[]
     for month in data['items']:
@@ -221,31 +222,34 @@ def render(event,source,match,test=False):
     return ('🧪 HISTORICAL TEST\n' if test else '')+f'{minute} — {label}'+('\n'+match if source=='Chelsea Official' or 'LINEUP' in label else '')+('\n\n'+info if info else '')+f'\n\n📡 Source: {source}'
 
 MODES={'full':'Полная','main':'Основные события','key':'Только ключевые'}
-def allowed_event(event,mode):
+def allowed_event(event,mode,source=None):
     if mode=='full': return True
+    if mode=='main' and source=='ESPN' and event[2] in ('⚠️ FOUL','👟 FREE KICK','Play delayed','Play resumes'): return False
     title=event[2].lower()
     if mode=='main' and title=='🚩 corner' and re.search(r'will take the corner|heading toward the corner flag|opportunity for .* to deliver the ball.*from a corner',event[3],re.I): return False
-    key=('goal','penalty','red card','lineup','kick-off','half-time','half time','full-time','full time','second half','extra time','shootout','var','added time','match ends','first half','final')
+    key=('goal','penalty','red card','lineup','team news','kick-off','half-time','half time','full-time','full time','second half','extra time','shootout','var','added time','match ends','first half','final')
     if any(v in title for v in key): return True
     return mode=='main' and any(v in title for v in ('shot','attempt','save','corner','substitution','yellow','offside','free kick','foul','woodwork','injury','blocked','delay','resume','chance','clearance'))
 
 class LiveMatch:
     def __init__(self,engine):
-        self.e=engine; self.lock=asyncio.Lock(); self.last='Нет проверок'; self.job=None; self.wake=asyncio.Event(); self.nextcal=0; self.send_lock=asyncio.Lock(); self.next_send=0
+        self.e=engine; self.lock=asyncio.Lock(); self.last='Нет проверок'; self.job=None; self.wake=asyncio.Event(); self.nextcal=0; self.espn_block_until=0; self.send_lock=asyncio.Lock(); self.next_send=0
         self.e.run('CREATE TABLE IF NOT EXISTS test_reports(id INTEGER PRIMARY KEY, source TEXT, match TEXT, mode TEXT, started TEXT, status TEXT)')
         self.e.run('CREATE TABLE IF NOT EXISTS test_report_messages(report_id INTEGER, seq INTEGER, body TEXT, PRIMARY KEY(report_id,seq))')
         self.e.run("UPDATE test_reports SET status='interrupted' WHERE status='running'")
         self.e.run('CREATE TABLE IF NOT EXISTS live_fixtures(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
+        self.e.run('CREATE TABLE IF NOT EXISTS espn_fixtures(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
         self.e.run('CREATE TABLE IF NOT EXISTS live_sent(match_id TEXT,source TEXT,event_id TEXT,revision TEXT,PRIMARY KEY(match_id,source,event_id))')
         self.e.run('CREATE TABLE IF NOT EXISTS live_message_ids(match_id TEXT,event_id TEXT,message_id INTEGER,PRIMARY KEY(match_id,event_id))')
     def get(self,k,default=''):
         r=self.e.db.execute('SELECT value FROM settings WHERE key=?',('live_'+k,)).fetchone(); return r[0] if r else default
     def set(self,k,v): self.e.run('INSERT OR REPLACE INTO settings VALUES(?,?)',('live_'+k,str(v)))
-    def rows(self): return [json.loads(r[0]) for r in self.e.db.execute('SELECT payload FROM live_fixtures')]
+    def calendar_table(self): return 'espn_fixtures' if self.get('source')=='ESPN' else 'live_fixtures'
+    def rows(self): return [json.loads(r[0]) for r in self.e.db.execute('SELECT payload FROM '+self.calendar_table())]
     def menu(self):
-        pairs=[('📥 Экспорт тестов TXT','live_exports'),('Детализация: '+MODES.get(self.get('detail','full'),MODES['full']),'live_detail'),('Источник LIVE: '+self.get('source','Chelsea Official'),'live_pick'),('Тест FotMob — Palace','live_testfot'),('Тест Flashscore — Palace','live_testflash'),('Проверка доступа к источникам','live_probe'),('Привязать Flashscore к ближайшему матчу','live_flashid'),('Вкл/выкл LIVE','live_toggle'),('Тема LIVE','live_thread'),('Тема тестов','live_testthread'),('Обновить календарь','live_refresh'),('Ближайшие матчи','live_calendar'),('Тест Chelsea — Palace','live_test0'),('Тест Forest — Chelsea','live_test1'),('Тест Liverpool — Chelsea (пен.)','live_test2'),('Тест Wrexham — Chelsea (ДВ)','live_test3'),('Проверить ближайший матч','live_next'),('Остановить тест','live_stop'),('Интервал LIVE','live_interval')]
+        pairs=[('📥 Экспорт тестов TXT','live_exports'),('Детализация: '+MODES.get(self.get('detail','full'),MODES['full']),'live_detail'),('Источник LIVE: '+self.get('source','Chelsea Official'),'live_pick'),('ESPN Commentary: '+('Manual' if self.get('espn_feed','manual')=='manual' else 'Play-by-Play'),'live_espnfeed'),('Тест ESPN — Palace','live_testespn'),('Диагностика ESPN и Chelsea','live_deep_probe'),('Тест FotMob — Palace','live_testfot'),('Тест Flashscore — Palace','live_testflash'),('Проверка доступа к источникам','live_probe'),('Привязать Flashscore к ближайшему матчу','live_flashid'),(('🟢 LIVE включён — выключить' if self.get('enabled')=='1' else '🔴 LIVE выключен — включить'),'live_toggle'),('Тема LIVE','live_thread'),('Тема тестов','live_testthread'),('Обновить календарь','live_refresh'),('Ближайшие матчи','live_calendar'),('Тест Chelsea — Palace','live_test0'),('Тест Forest — Chelsea','live_test1'),('Тест Liverpool — Chelsea (пен.)','live_test2'),('Тест Wrexham — Chelsea (ДВ)','live_test3'),('Проверить ближайший матч','live_next'),('Остановить тест','live_stop'),('Интервал LIVE','live_interval')]
         return InlineKeyboardMarkup([[InlineKeyboardButton(a,callback_data=b)] for a,b in pairs])
-    def status(self): return f'🔵 BLUECORE Match Centre\nLIVE: {self.get("enabled","0")} | {self.get("source","Chelsea Official")}\nДетализация: {MODES.get(self.get("detail","full"),MODES["full"])}\nТема LIVE: {self.get("thread","не задана")}\nТема тестов: {self.get("testthread","не задана")}\n{self.last}'
+    def status(self): return f'🔵 BLUECORE Match Centre v1.7.1 Commentary Preview\nLIVE: {self.get("enabled","0")} | {self.get("source","Chelsea Official")}\nДетализация: {MODES.get(self.get("detail","full"),MODES["full"])}\nТема LIVE: {self.get("thread","не задана")}\nТема тестов: {self.get("testthread","не задана")}\n{self.last}'
     async def send(self,bot,thread,text):
         if not thread: raise ValueError('Не назначена тема')
         async with self.send_lock:
@@ -260,18 +264,30 @@ class LiveMatch:
     async def fetch(self,client,url):
         r=await client.get(url); r.raise_for_status(); return r
     async def sync(self,client,bot):
-        data=(await self.fetch(client,CAL)).json(); rows=fixtures(data)
+        is_espn=self.get('source')=='ESPN'; table=self.calendar_table()
+        if is_espn:
+            if os.getenv('ESPN_COMMENTARY_AUTHORIZED')!='1':
+                self.last='ESPN: для сетевого доступа и публикации требуется разрешение (см. README)'; return
+            rows=espn_page.fixtures(await espn_page.get_page(client,espn_page.FIXTURES))
+        else: rows=fixtures((await self.fetch(client,CAL)).json())
         if not rows: raise ValueError('Пустой календарь; сохранён предыдущий')
         old={x['id']:x for x in self.rows()}; first=not old
         for x in rows:
             prev=old.get(x['id']); fields=('date','clock','status','venue','home','away','competition')
             changes=[f'{k}: {prev[k]} → {x[k]}' for k in fields if prev and prev.get(k)!=x.get(k)]
             if not first and (not prev or changes) and self.get('enabled')=='1' and self.get('thread'):
-                await self.send(bot,self.get('thread'),('📅 FIXTURE UPDATED' if prev else '📅 NEW FIXTURE')+'\n'+x['home']+' vs '+x['away']+'\n'+x['competition']+'\n'+x['date']+' '+x['clock']+' (UK)\n'+'\n'.join(changes)+'\nSource: Chelsea Official')
-            self.e.run('INSERT OR REPLACE INTO live_fixtures VALUES(?,?)',(x['id'],json.dumps(x)))
+                await self.send(bot,self.get('thread'),('📅 FIXTURE UPDATED' if prev else '📅 NEW FIXTURE')+'\n'+x['home']+' vs '+x['away']+'\n'+x['competition']+'\n'+x['date']+' '+x['clock']+' (UK)\n'+'\n'.join(changes)+'\nSource: '+('ESPN' if is_espn else 'Chelsea Official'))
+            self.e.run('INSERT OR REPLACE INTO '+table+' VALUES(?,?)',(x['id'],json.dumps(x)))
         self.last=f'Календарь: {len(rows)} матчей; '+datetime.now(timezone.utc).strftime('%H:%M:%S UTC')
     async def reserve_live(self,client,bot,x,source):
-        if source=='FotMob':
+        if source=='ESPN':
+            if os.getenv('ESPN_COMMENTARY_AUTHORIZED')!='1':
+                self.last='ESPN: нет подтверждения разрешения на использование'; return
+            feed=self.get('espn_feed','manual'); mid=x['espn_id']
+            page=await espn_page.get_page(client,espn_page.commentary_url(mid))
+            events,state=espn_page.events(page,mid,feed,x)
+            if not events and state=='in': raise ValueError('ESPN selected commentary feed empty; no automatic switching')
+        elif source=='FotMob':
             rows=reserve.fot_rows((await self.fetch(client,reserve.FOT+'teams?id=8455&ccode3=GBR')).json()) if not hasattr(self,'fot_cache') else self.fot_cache
             matches=[r for r in rows if r['home'].lower()==x['home'].lower() and r['away'].lower()==x['away'].lower() and r['ts'] and x['ts'] and abs(r['ts']-x['ts'])<10800]
             if len(matches)!=1: raise ValueError('FotMob: match mapping unavailable')
@@ -282,7 +298,7 @@ class LiveMatch:
             events=await reserve.flash_fetch(client,mid)
         for event in events:
             if self.get('source','Chelsea Official')!=source or self.get('enabled')!='1': break
-            if not allowed_event(event,self.get('detail','full')): continue
+            if not allowed_event(event,self.get('detail','full'),source): continue
             k=event[0]; msg=render(event,source,x['home']+' vs '+x['away'])
             if not msg: continue
             rev=hashlib.sha256(msg.encode()).hexdigest()
@@ -328,15 +344,25 @@ class LiveMatch:
         async with httpx.AsyncClient(timeout=20,follow_redirects=True,headers={'User-Agent':'BLUECORE/1.0'}) as client:
             while True:
                 try:
-                    now=time.time(); active=[x for x in self.rows() if x['ts'] and -21600< x['ts']-now<7200 and x['status'].lower() not in ('postponed','cancelled','canceled','abandoned')]
+                    now=time.time()
+                    if self.get('source')=='ESPN' and now<self.espn_block_until:
+                        await asyncio.sleep(min(30,self.espn_block_until-now)); continue
+                    active=[x for x in self.rows() if x['ts'] and -21600< x['ts']-now<7200 and x['status'].lower() not in ('postponed','cancelled','canceled','abandoned')]
                     if now>=self.nextcal:
                         await self.sync(client,bot); self.nextcal=now+(60 if active else 900)
                         if self.get('source')=='FotMob':
                             self.fot_cache=reserve.fot_rows((await self.fetch(client,reserve.FOT+'teams?id=8455&ccode3=GBR')).json())
                     if self.get('enabled')=='1' and self.get('thread'):
+                        active=[x for x in self.rows() if x['ts'] and -21600<x['ts']-time.time()<7200 and x['status'].lower() not in ('postponed','cancelled','canceled','abandoned')]
                         for x in active: await self.live(client,bot,x)
                 except asyncio.CancelledError: raise
-                except Exception as exc: self.last='Ошибка: '+type(exc).__name__; logging.exception('Live match check failed'); self.nextcal=max(self.nextcal,time.time()+60); await asyncio.sleep(30)
+                except Exception as exc:
+                    self.last='Ошибка: '+type(exc).__name__
+                    if self.get('source')=='ESPN' and isinstance(exc,httpx.HTTPStatusError):
+                        code=exc.response.status_code; self.last='ESPN: HTTP '+str(code)
+                        if code in (401,403,429) or 300<=code<400:
+                            retry=exc.response.headers.get('Retry-After',''); self.espn_block_until=time.time()+max(900,int(retry) if retry.isdigit() else 0); self.last+='; пауза запросов минимум 15 мин.'
+                    logging.exception('Live match check failed'); self.nextcal=max(self.nextcal,time.time()+60); await asyncio.sleep(30)
                 try: await asyncio.wait_for(self.wake.wait(),timeout=int(self.get('interval','15')))
                 except asyncio.TimeoutError: pass
                 self.wake.clear()
@@ -344,14 +370,15 @@ class LiveMatch:
         from pathlib import Path
         source=SOURCES[0]
         if isinstance(index,str):
-            source=index; archive={'name':'Chelsea vs Crystal Palace','events':json.loads(Path(__file__).with_name('reserve_archive.json').read_text())[source]}
+            source=index; key='ESPN_'+self.get('espn_feed','manual') if source=='ESPN' else source; archive={'name':'Chelsea vs Crystal Palace','events':json.loads(Path(__file__).with_name('reserve_archive.json').read_text())[key]}
         else: archive=json.loads(Path(__file__).with_name('archive12.json').read_text())[index]
+        if source=='ESPN': archive['name']+=' | '+self.get('espn_feed','manual')
         events=archive['events']; sent=0; mode=self.get('detail','full')
         rid=self.e.run('INSERT INTO test_reports(source,match,mode,started,status) VALUES(?,?,?,?,?)',(source,archive['name'],mode,datetime.now(timezone.utc).isoformat(),'running')).lastrowid
         status='completed'
         try:
             for event in events:
-                if not allowed_event(event,mode): continue
+                if not allowed_event(event,mode,source): continue
                 msg=render(event,source,archive['name'],True)
                 if msg:
                     await self.send(bot,self.get('testthread'),msg); sent+=1
@@ -367,7 +394,7 @@ class LiveMatch:
         row=self.e.db.execute('SELECT source,match,mode,started,status FROM test_reports WHERE id=?',(rid,)).fetchone()
         messages=[r[0] for r in self.e.db.execute('SELECT body FROM test_report_messages WHERE report_id=? ORDER BY seq',(rid,))]
         source,match,mode,started,status=row
-        text=f'BLUECORE Match Centre v1.6\nSource: {source}\nMatch: {match}\nMode: {mode}\nStarted (UTC): {started}\nStatus: {status}\nMessages: {len(messages)}\n\n'+'\n\n'+('\n\n'+'-'*50+'\n\n').join(messages)
+        text=f'BLUECORE Match Centre v1.7.1 Commentary Preview\nSource: {source}\nMatch: {match}\nMode: {mode}\nStarted (UTC): {started}\nStatus: {status}\nMessages: {len(messages)}\n\n'+'\n\n'+('\n\n'+'-'*50+'\n\n').join(messages)
         return text.encode('utf-8-sig')
     async def export_reports(self,q,c,a):
         import io,zipfile
@@ -375,12 +402,12 @@ class LiveMatch:
             buttons=[[InlineKeyboardButton('📄 '+name,callback_data='live_report_'+str(i))] for i,name in enumerate(SOURCES)]
             buttons += [[InlineKeyboardButton('📦 Все последние тесты ZIP',callback_data='live_report_all')],[InlineKeyboardButton('🔙 Назад',callback_data='live_back')]]
             await q.message.reply_text('Последний тест каждого источника (включая частичный).',reply_markup=InlineKeyboardMarkup(buttons)); return
-        suffix=a.removeprefix('live_report_'); sources=SOURCES if suffix=='all' else [SOURCES[int(suffix)]] if suffix in ('0','1','2') else []
+        suffix=a.removeprefix('live_report_'); sources=SOURCES if suffix=='all' else [SOURCES[int(suffix)]] if suffix in ('0','1','2','3') else []
         reports=[]
         for source in sources:
             row=self.e.db.execute('SELECT id FROM test_reports WHERE source=? ORDER BY id DESC LIMIT 1',(source,)).fetchone()
             if row: reports.append((source.replace(' ','_')+'_'+str(row[0])+'.txt',self.report_bytes(row[0])))
-        if not reports: await q.message.reply_text('Нет сохранённых тестов. Запустите новый тест v1.6.'); return
+        if not reports: await q.message.reply_text('Нет сохранённых тестов. Запустите новый тест.'); return
         if suffix=='all':
             buf=io.BytesIO()
             with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
@@ -396,6 +423,11 @@ class LiveMatch:
         if a.startswith('live_mode_') and a[10:] in MODES:
             if self.get('enabled')=='1': await q.message.reply_text('Выключите LIVE перед сменой детализации. Меняйте режим между матчами.'); return
             self.set('detail',a[10:])
+        if a=='live_espnfeed':
+            if self.get('enabled')=='1' or any(x['ts'] and -21600<x['ts']-time.time()<0 for x in self.rows()):
+                await q.message.reply_text('Меняйте поток ESPN только между матчами при выключенном LIVE.'); return
+            self.set('espn_feed','plays' if self.get('espn_feed','manual')=='manual' else 'manual')
+            await q.message.reply_text('ESPN Commentary: '+self.get('espn_feed')); return
         if a=='live_pick':
             await q.message.reply_text('Выберите источник LIVE. Переключение во время матча заблокировано для защиты от дублей.',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(n,callback_data='live_choose'+str(i))] for i,n in enumerate(SOURCES)])); return
         if a.startswith('live_choose'):
@@ -406,23 +438,61 @@ class LiveMatch:
             rows=sorted((x for x in self.rows() if x['ts'] and x['ts']>time.time()),key=lambda x:x['ts'])
             if not rows: await q.message.reply_text('Нет будущего матча'); return
             c.user_data['panel_action']='flash:'+rows[0]['id']; await q.message.reply_text('Введите 8 символов mid для '+rows[0]['home']+' vs '+rows[0]['away']); return
+        if a=='live_deep_probe':
+            lines=['Диагностика с Bothost (без публикации в группу)']
+            async with httpx.AsyncClient(timeout=20,follow_redirects=False,headers={'User-Agent':'BLUECORE/1.0'}) as client:
+                async def check(label,url):
+                    try:
+                        r=await client.get(url); lines.append(label+': HTTP '+str(r.status_code))
+                        if r.is_redirect:
+                            from urllib.parse import urlsplit
+                            lines.append('Redirect path: '+urlsplit(r.headers.get('location','')).path)
+                        return r
+                    except Exception as e: lines.append(label+': '+type(e).__name__); return None
+                await check('Chelsea calendar',CAL)
+                if os.getenv('ESPN_COMMENTARY_AUTHORIZED')=='1':
+                    try:
+                        erows=espn_page.fixtures(await espn_page.get_page(client,espn_page.FIXTURES)); lines.append('ESPN website calendar: '+str(len(erows))+' matches')
+                        hpage=await espn_page.get_page(client,espn_page.commentary_url(espn_page.HISTORY))
+                        for feed in ('manual','plays'): lines.append('ESPN website '+feed+': '+str(len(espn_page.events(hpage,espn_page.HISTORY,feed)[0]))+' comments')
+                    except Exception as e: lines.append('ESPN website: '+str(e)[:200])
+                else: lines.append('ESPN website check skipped: authorization not confirmed')
+                rows=sorted((x for x in self.rows() if x['ts'] and x['ts']>time.time()),key=lambda x:x['ts'])
+                if rows:
+                    x=rows[0]; lines.append(x['home']+' vs '+x['away'])
+                    r=await check('Chelsea upcoming match page',x['url'])
+                    if r is not None and r.status_code==200:
+                        try: lines.append('Chelsea commentary endpoint: '+('found' if snapshot(r.text)['endpoint'] else 'not announced'))
+                        except Exception as e: lines.append('Chelsea page parser: '+type(e).__name__)
+                    try:
+                        d,mid,league=await espn.fetch_match(client,x); lines.append('ESPN upcoming: HTTP 200 | ID '+mid+' | parsed events '+str(len(espn.events(d))))
+                    except Exception as e: lines.append('ESPN upcoming: '+str(e)[:250])
+                else: lines.append('No upcoming fixture in local calendar')
+                r=await check('ESPN historical summary',espn.event_url('eng.1',espn.HISTORY))
+                if r is not None and r.status_code==200:
+                    try: lines.append('ESPN historical parsed events: '+str(len(espn.events(r.json()))))
+                    except Exception as e: lines.append('ESPN parser: '+type(e).__name__)
+            await q.message.reply_text('\n'.join(lines)[:3900]); return
         if a=='live_probe':
             async with httpx.AsyncClient(timeout=15,follow_redirects=True) as client:
                 async def probe(name,url):
                     try:
                         r=await client.get(url); return name+': HTTP '+str(r.status_code)
                     except Exception as e: return name+': '+type(e).__name__
-                results=await asyncio.gather(probe('Chelsea Official',CAL),probe('FotMob',reserve.FOT+'matchDetails?matchId=5795538'),probe('Flashscore',reserve.FLASH+'df_lc_1_WQYaD8uH'))
+                results=await asyncio.gather(probe('Chelsea Official',CAL),probe('FotMob',reserve.FOT+'matchDetails?matchId=5795538'),probe('Flashscore',reserve.FLASH+'df_lc_1_WQYaD8uH'),probe('ESPN',espn.event_url('eng.1',espn.HISTORY)))
             await q.message.reply_text('Проверка HTTP (не гарантия LIVE):\n'+'\n'.join(results)); return
-        if a in ('live_testfot','live_testflash'):
+        if a in ('live_testfot','live_testflash','live_testespn'):
             if not self.get('testthread'): await q.message.reply_text('Назначьте тему тестов'); return
             if self.job and not self.job.done(): await q.message.reply_text('Тест уже идёт'); return
-            self.job=asyncio.create_task(self.test(c.bot,q.message.reply_text,'FotMob' if a=='live_testfot' else 'Flashscore')); await q.message.reply_text('Запущен архивный тест'); return
+            self.job=asyncio.create_task(self.test(c.bot,q.message.reply_text,{'live_testfot':'FotMob','live_testflash':'Flashscore','live_testespn':'ESPN'}[a])); await q.message.reply_text('Запущен архивный тест'); return
         if a in ('live_thread','live_testthread','live_interval'):
             c.user_data['panel_action']=a; await q.message.reply_text('Введите ID темы' if a!='live_interval' else 'Введите интервал 10–300 секунд'); return
         if a=='live_toggle':
+            if self.get('source')=='ESPN' and self.get('enabled')!='1' and os.getenv('ESPN_COMMENTARY_AUTHORIZED')!='1':
+                await q.message.reply_text('ESPN LIVE требует разрешения на автоматический доступ и публикацию. См. README.'); return
             if not self.get('thread'): await q.message.reply_text('Сначала назначьте тему LIVE'); return
-            self.set('enabled','0' if self.get('enabled')=='1' else '1')
+            self.set('enabled','0' if self.get('enabled')=='1' else '1'); self.wake.set()
+            await q.message.reply_text('🟢 LIVE включён' if self.get('enabled')=='1' else '🔴 LIVE выключен')
         if a.startswith('live_src'): k=a[5:]; self.set(k,'0' if self.get(k,'1' if k=='src0' else '0')=='1' else '1')
         if a=='live_refresh': self.nextcal=0; self.wake.set()
         if a=='live_next':
