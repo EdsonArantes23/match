@@ -30,8 +30,9 @@ class Engine:
     async def start(self,app):
         diagnostic("Telegram initialized; starting match loop")
         self.task=asyncio.create_task(self.live.loop(app.bot))
+        self.sender=asyncio.create_task(self.live.delivery.sender(app.bot))
     async def stop(self,app):
-        tasks=([self.task] if hasattr(self,"task") else [])+([self.live.job] if self.live.job else [])
+        tasks=([self.task,self.sender] if hasattr(self,"task") else [])+([self.live.job] if self.live.job else [])
         for t in tasks: t.cancel()
         await asyncio.gather(*tasks,return_exceptions=True); self.db.close()
     async def menu(self,u,c):
@@ -48,7 +49,7 @@ class Engine:
 
 def main():
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s'); logging.getLogger('httpx').setLevel(logging.WARNING)
-    diagnostic('v1.7.1 Commentary Preview: checking environment')
+    diagnostic('v1.8 Official Stability: checking environment')
     for key in ('BOT_TOKEN','GROUP_ID','ADMIN_ID'):
         if not os.getenv(key,'').strip(): raise RuntimeError('Missing environment variable: '+key)
     int(os.environ['GROUP_ID']); int(os.environ['ADMIN_ID'])
@@ -60,7 +61,7 @@ def main():
     e=Engine(); diagnostic('SQLite OK; initializing Telegram application'); app=Application.builder().token(os.environ['BOT_TOKEN']).post_init(e.start).post_shutdown(e.stop).build()
     app.add_handler(CommandHandler(['start','help','status'],e.menu)); app.add_handler(CallbackQueryHandler(e.callback,pattern='^live')); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,e.input)); app.add_error_handler(e.error); app.run_polling()
 if __name__=='__main__':
-    diagnostic('BLUECORE v1.7.1 Commentary Preview process started')
+    diagnostic('BLUECORE v1.8 Official Stability process started')
     try:
         main()
     except Exception as exc:

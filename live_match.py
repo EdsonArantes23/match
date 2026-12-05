@@ -1,4 +1,5 @@
 import reserve, espn, espn_page
+from official_delivery import OfficialDelivery, media_map, minute_value, norm, format_html, cancellation
 import os
 import asyncio, json, hashlib, logging, re, time
 from datetime import datetime, timezone
@@ -88,14 +89,14 @@ def snapshot(html):
 
 def official_events(d, snap=None):
     snap=snap or {}; m=snap.get('match',{}); mu=m.get('matchUp',{}); home=mu.get('home',{}).get('clubName','Home'); away=mu.get('away',{}).get('clubName','Away')
-    score=[0,0]; pens=[0,0]; shoot=False; extra=False; out=[]; lastgoal=None
+    score=[0,0]; pens=[0,0]; shoot=False; extra=False; out=[]; goals=[]; reviews=[]; cancelled=set()
     def emit(k,minute,title,body): out.append((str(k),minute,title,'FACTS:\n'+body))
     def scoreboard(): return f'{home} {score[0]}–{score[1]} {away}'
-    def name(x): return ' '.join(str(x.get(k) or '') for k in ('firstName','secondName')).strip()
+    def name(x): return ' '.join(' '.join(str(x.get(k) or '').split()) for k in ('firstName','secondName')).strip()
     for side in ('home','away'):
         l=snap.get('lineups',{}).get(side,{})
         if not l.get('starting'): continue
-        det=l.get('details',{}); lines=[f"Manager: {det.get('manager','—')}", 'Formation: '+'-'.join(str(det.get('formation',''))),'Starting XI:']
+        det=l.get('details',{}); lines=[f"Manager: {det.get('manager','—')}", 'Formation: '+(str(det.get('formation','')) if '-' in str(det.get('formation','')) else '-'.join(str(det.get('formation','')))),'Starting XI:']
         for group in ('starting','subs'):
             if group=='subs': lines.append('\nSubstitutes:')
             lines.extend(f"{x.get('shirtNumber','')}. {name(x)}" for x in l.get(group,[]))
@@ -107,32 +108,74 @@ def official_events(d, snap=None):
             if 'extra time' in low: extra=True; label='EXTRA TIME — SECOND HALF' if 'second' in low else 'EXTRA TIME — FIRST HALF'
             else: label='SECOND HALF UNDERWAY' if 'second' in low or minute.startswith(('45','46')) else 'KICK-OFF'
             emit(k,minute,'▶️ '+label,scoreboard()); continue
-        if icon in ('Goal','OwnGoal','PenaltyGoal'):
+        if icon in ('Goal','OwnGoal','PenaltyGoal') and not cancellation(title,text):
             if shoot or re.search(r'\d+\(\d+\)',text):
                 shoot=True
                 if team: pens[0 if team==home else 1]+=1
                 emit(k,'PENS','⚽️ PENALTY SCORED — '+team.upper(),text.split('. ',1)[-1].replace('converts the penalty','converts the spot-kick')+f'\nPenalty shootout: {pens[0]}–{pens[1]}'); continue
+            before=tuple(score)
             if isinstance(x.get('homeScore'),int) and isinstance(x.get('awayScore'),int): score[:]=[x['homeScore'],x['awayScore']]
+            else:
+                sm=re.search(r'Goal!\s*'+re.escape(home)+r'\s+(\d+),\s*'+re.escape(away)+r'\s+(\d+)',text,re.I)
+                if sm: score[:]=[int(sm[1]),int(sm[2])]
             scorer=x.get('goalScorerName') or ''; assist=x.get('goalAssistPlayerName') or ''
             shot=re.search(r'\. (.+?) (left footed|right footed|header|converts the penalty) (.*)',text,re.I)
             if not scorer and shot: scorer=shot[1]
             if icon=='OwnGoal': scorer=text.split('. ',1)[0].replace('Own Goal by ','')
             if not assist:
                 a=re.search(r'Assisted by (.+?)(?: with | following |\.|$)',text); assist=a[1] if a else ''
+            scorer=' '.join(scorer.split()); assist=' '.join(assist.split())
+            if not team and tuple(score)!=before:
+                if score[0]==before[0]+1 and score[1]==before[1]: team=home
+                elif score[1]==before[1]+1 and score[0]==before[0]: team=away
             lines=[scoreboard()]
-            if scorer: lines.append(('Own goal: ' if icon=='OwnGoal' else 'Goalscorer: ')+str(x.get('goalScorerSquadNumber') or '')+' '+scorer)
-            if assist: lines.append('Assist: '+assist)
-            if shot: lines.append(shot[1]+' '+({'left footed':'scores with the left foot','right footed':'scores with the right foot','header':'scores with a header','converts the penalty':'converts the penalty'}[shot[2].lower()])+' '+shot[3].split('. Assisted')[0].split('.Goal confirmed')[0])
-            emit(k,minute,'⚽️ GOAL — '+team.upper(), '\n'.join(lines)); lastgoal=len(out)-1; continue
-        if 'goal ruled out' in title.lower() or 'goal disallowed' in low or 'canceled out by var' in low:
-            if lastgoal is not None:
-                old=out[lastgoal]; scoring=old[2].split(' — ')[-1]; idx=0 if scoring==home.upper() else 1; score[idx]=max(0,score[idx]-1); out[lastgoal]=(old[0],old[1],'❌ GOAL DISALLOWED', 'FACTS:\n'+scoreboard()+'\nVAR: goal overturned.')
-            emit(k,minute,'❌ GOAL DISALLOWED',scoreboard()+'\nVAR: goal overturned.'); continue
-        if icon=='ContentiousRefereeDecisions': emit(k,minute,'📺 VAR REVIEW',text); continue
+            if scorer: lines.append(('Own goal: ' if icon=='OwnGoal' else 'Goalscorer: ')+(str(x.get('goalScorerSquadNumber') or '')+' '+scorer).strip())
+            if assist: lines.append('Assist: '+(str(x.get('goalAssistPlayerSquadNumber') or '')+' '+assist).strip())
+            if text: lines.append(text)
+            # An explicit provider event ID, or the same scorer/minute/score, is required to merge goals.
+            duplicate=next((g for g in goals if g['key'] not in cancelled and ((x.get('optaMessageId') and g['opta']==x.get('optaMessageId')) or (scorer and norm(scorer)==norm(g['scorer']) and minute==g['minute'] and tuple(score)==g['score']))),None)
+            if duplicate:
+                continue
+            emit(k,minute,'⚽️ GOAL'+(' — '+team.upper() if team else ''), '\n'.join(lines))
+            goals.append(dict(key=k,idx=len(out)-1,minute=minute,scorer=scorer,team=team,score=tuple(score),before=before,opta=x.get('optaMessageId')))
+            continue
+        if cancellation(title,text):
+            # Editorial clock stamps are not match minutes; never use them to cancel a goal.
+            mv=minute_value(minute)
+            if mv is None: continue
+            combined=norm(title+' '+text)
+            candidates=[]
+            for g in goals:
+                gm=minute_value(g['minute']); who=norm(g['scorer']); surname=who.split()[-1] if who else ''
+                if g['key'] in cancelled or gm is None or not 0<=mv-gm<=3: continue
+                named=bool(surname and re.search(r'\b'+re.escape(surname)+r'\b',combined))
+                reviewed=any(r['key']==g['key'] and 0<=mv-r['minute']<=2 for r in reviews)
+                # A named scorer, or an explicit preceding VAR review tied to that scorer.
+                if named or reviewed: candidates.append(g)
+            if len(candidates)==1:
+                g=candidates[0]; cancelled.add(g['key']); old=out[g['idx']]
+                if tuple(score)==g['score']: score[:]=g['before']
+                out[g['idx']]=(old[0],old[1],'❌ GOAL DISALLOWED','FACTS:\n'+('Goalscorer: '+g['scorer']+'\n' if g['scorer'] else '')+text)
+            else:
+                # No invented score or cancellation of another goal.
+                emit(k,minute,'📺 VAR — GOAL DISALLOWED',text or title)
+            continue
+        if icon=='ContentiousRefereeDecisions':
+            mv=minute_value(minute); combined=norm(text)
+            if mv is not None:
+                for g in goals:
+                    gm=minute_value(g['minute']); who=norm(g['scorer']); surname=who.split()[-1] if who else ''
+                    # Some provider goal records omit structured scorer; raw goal text supplied above.
+                    if gm is not None and 0<=mv-gm<=3 and surname and re.search(r'\b'+re.escape(surname)+r'\b',combined): reviews.append(dict(key=g['key'],minute=mv))
+                emit(k,minute,'📺 VAR REVIEW',text)
+            continue
+        if icon.lower().replace(' ','') in ('secondyellowcard','secondyellow','yellowredcard','secondyellowredcard','redcard') or re.search(r'\bsecond yellow(?: card)?\b|\bsecond bookable offence\b',low):
+            if minute_value(minute) is not None and text: emit(k,minute,'🟥 RED CARD'+(' — SECOND YELLOW' if 'second' in low or 'second' in icon.lower() or 'yellowred' in icon.lower() else ''),text)
+            continue
         if icon in ('PenaltyMiss','PenaltySaved','PenaltyWon','PenaltyLost','HitPost'):
             if icon=='PenaltyLost': continue
             emit(k,'PENS' if shoot else minute,{'PenaltyMiss':'❌ Penalty missed','PenaltySaved':'🧤 Penalty saved','PenaltyWon':'🚨 Penalty awarded','HitPost':'💥 Woodwork'}[icon],text+(f'\nPenalty shootout: {pens[0]}–{pens[1]}' if shoot else '')); continue
-        if icon=='Unknown':
+        if icon in ('Unknown',''):
             a=re.search(r'(\d+) minutes? of added time',text,re.I)
             if a: emit(k,minute,'⏱️ ADDED TIME',f'A minimum of {a[1]} additional minute(s).')
             continue
@@ -140,13 +183,14 @@ def official_events(d, snap=None):
             if icon in ('MatchEnd','PenaltiesOver'): continue
             emit(k,minute,{'FirstHalfEnd':'⏸ HALF-TIME','SecondHalfEnd':'END OF REGULATION TIME','ExtraTimeFirstHalfEnd':'⏸ EXTRA TIME — HALF-TIME','ExtraTimeSecondHalfEnd':'END OF EXTRA TIME'}[icon],scoreboard()); continue
         if icon=='LineupsAnnouced' or not icon: continue
-        if icon in ('Save','Miss','AttemptBlocked'):
-            a=re.search(r'Attempt (?:saved|missed|blocked)\. (.+?) (left footed|right footed|header) (?:shot )?(.*)',text,re.I)
-            if a: emit(k,minute,{'Save':'🧤 Save','Miss':'🎯 Shot off target','AttemptBlocked':'🛡 Blocked shot'}[icon],a[1]+"'s "+{'left footed':'left-footed shot','right footed':'right-footed shot','header':'header'}[a[2].lower()]+' '+a[3]); continue
+        if icon in ('Save','Miss','AttemptBlocked','StartDelay','EndDelay'):
+            if text: emit(k,minute,{'Save':'🧤 Save','Miss':'🎯 Shot off target','AttemptBlocked':'🛡 Blocked shot','StartDelay':'⏳ Play delayed','EndDelay':'▶️ Play resumes'}[icon],text)
+            continue
         if icon=='Sub':
             emit(k,minute,'🔄 Substitution — '+team,'🟢 ON: '+str(x.get('subOnSquadNumber') or '')+' '+str(x.get('subOnName') or '')+'\n🔴 OFF: '+str(x.get('subOffSquadNumber') or '')+' '+str(x.get('subOffName') or '')); continue
         for ev in legacy_events({'comments':[x]}):
             if ev[3]!='FACTS:\n': out.append(ev)
+            elif text and minute_value(minute) is not None: emit(k,minute,ev[2],text)
     if m.get('isResult') or m.get('status')=='PostMatch':
         h=mu.get('home',{}); a=mu.get('away',{}); lines=[f"{home} {h.get('score','?')}–{a.get('score','?')} {away}"]
         if h.get('penaltyScore') is not None and a.get('penaltyScore') is not None: lines.append(f"Penalties: {h['penaltyScore']}–{a['penaltyScore']}")
@@ -241,28 +285,33 @@ class LiveMatch:
         self.e.run('CREATE TABLE IF NOT EXISTS espn_fixtures(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
         self.e.run('CREATE TABLE IF NOT EXISTS live_sent(match_id TEXT,source TEXT,event_id TEXT,revision TEXT,PRIMARY KEY(match_id,source,event_id))')
         self.e.run('CREATE TABLE IF NOT EXISTS live_message_ids(match_id TEXT,event_id TEXT,message_id INTEGER,PRIMARY KEY(match_id,event_id))')
+        self.delivery=OfficialDelivery(self); self.comment_cache={}
+        # Keep this bot on its own source; legacy archive tests remain available.
+        self.set('source','Chelsea Official')
     def get(self,k,default=''):
         r=self.e.db.execute('SELECT value FROM settings WHERE key=?',('live_'+k,)).fetchone(); return r[0] if r else default
     def set(self,k,v): self.e.run('INSERT OR REPLACE INTO settings VALUES(?,?)',('live_'+k,str(v)))
     def calendar_table(self): return 'espn_fixtures' if self.get('source')=='ESPN' else 'live_fixtures'
     def rows(self): return [json.loads(r[0]) for r in self.e.db.execute('SELECT payload FROM '+self.calendar_table())]
     def menu(self):
-        pairs=[('📥 Экспорт тестов TXT','live_exports'),('Детализация: '+MODES.get(self.get('detail','full'),MODES['full']),'live_detail'),('Источник LIVE: '+self.get('source','Chelsea Official'),'live_pick'),('ESPN Commentary: '+('Manual' if self.get('espn_feed','manual')=='manual' else 'Play-by-Play'),'live_espnfeed'),('Тест ESPN — Palace','live_testespn'),('Диагностика ESPN и Chelsea','live_deep_probe'),('Тест FotMob — Palace','live_testfot'),('Тест Flashscore — Palace','live_testflash'),('Проверка доступа к источникам','live_probe'),('Привязать Flashscore к ближайшему матчу','live_flashid'),(('🟢 LIVE включён — выключить' if self.get('enabled')=='1' else '🔴 LIVE выключен — включить'),'live_toggle'),('Тема LIVE','live_thread'),('Тема тестов','live_testthread'),('Обновить календарь','live_refresh'),('Ближайшие матчи','live_calendar'),('Тест Chelsea — Palace','live_test0'),('Тест Forest — Chelsea','live_test1'),('Тест Liverpool — Chelsea (пен.)','live_test2'),('Тест Wrexham — Chelsea (ДВ)','live_test3'),('Проверить ближайший матч','live_next'),('Остановить тест','live_stop'),('Интервал LIVE','live_interval')]
-        return InlineKeyboardMarkup([[InlineKeyboardButton(a,callback_data=b)] for a,b in pairs])
-    def status(self): return f'🔵 BLUECORE Match Centre v1.7.1 Commentary Preview\nLIVE: {self.get("enabled","0")} | {self.get("source","Chelsea Official")}\nДетализация: {MODES.get(self.get("detail","full"),MODES["full"])}\nТема LIVE: {self.get("thread","не задана")}\nТема тестов: {self.get("testthread","не задана")}\n{self.last}'
+        pairs=[('📥 LIVE журнал ZIP','live_journal'),('📥 Экспорт тестов TXT','live_exports'),('Детализация: '+MODES.get(self.get('detail','full'),MODES['full']),'live_detail'),('Источник LIVE: '+self.get('source','Chelsea Official'),'live_pick'),('ESPN Commentary: '+('Manual' if self.get('espn_feed','manual')=='manual' else 'Play-by-Play'),'live_espnfeed'),('Тест ESPN — Palace','live_testespn'),('Диагностика ESPN и Chelsea','live_deep_probe'),('Тест FotMob — Palace','live_testfot'),('Тест Flashscore — Palace','live_testflash'),('Проверка доступа к источникам','live_probe'),('Привязать Flashscore к ближайшему матчу','live_flashid'),(('🟢 LIVE включён — выключить' if self.get('enabled')=='1' else '🔴 LIVE выключен — включить'),'live_toggle'),('Тема LIVE','live_thread'),('Тема тестов','live_testthread'),('Обновить календарь','live_refresh'),('Ближайшие матчи','live_calendar'),('Тест Chelsea — Palace','live_test0'),('Тест Forest — Chelsea','live_test1'),('Тест Liverpool — Chelsea (пен.)','live_test2'),('Тест Wrexham — Chelsea (ДВ)','live_test3'),('Проверить ближайший матч','live_next'),('Остановить тест','live_stop'),('Интервал LIVE','live_interval')]
+        return InlineKeyboardMarkup([[InlineKeyboardButton(a,callback_data=b)] for a,b in pairs if b not in ('live_pick','live_espnfeed','live_flashid','live_deep_probe','live_probe')])
+    def status(self): return f'🔵 BLUECORE Match Centre v1.8 Official Stability\nLIVE: {self.get("enabled","0")} | {self.get("source","Chelsea Official")}\nДетализация: {MODES.get(self.get("detail","full"),MODES["full"])}\nТема LIVE: {self.get("thread","не задана")}\nТема тестов: {self.get("testthread","не задана")}\n{self.last}\n{self.delivery.status()}'
     async def send(self,bot,thread,text):
         if not thread: raise ValueError('Не назначена тема')
         async with self.send_lock:
             while True:
                 await asyncio.sleep(max(0,self.next_send-time.monotonic()))
                 try:
-                    msg=await bot.send_message(chat_id=self.e.chat,message_thread_id=int(thread),text=text[:3900]); self.next_send=time.monotonic()+3.5; return msg.message_id
+                    msg=await bot.send_message(chat_id=self.e.chat,message_thread_id=int(thread),text=format_html(text[:3900]),parse_mode='HTML',disable_web_page_preview=True); self.next_send=time.monotonic()+3.5; return msg.message_id
                 except RetryAfter as ex:
                     delay=ex.retry_after.total_seconds() if hasattr(ex.retry_after,'total_seconds') else float(ex.retry_after)
                     self.next_send=time.monotonic()+delay+1
                     logging.warning('Telegram flood control: waiting %.1f seconds',delay+1)
     async def fetch(self,client,url):
-        r=await client.get(url); r.raise_for_status(); return r
+        r=await client.get(url); r.raise_for_status()
+        if r.status_code!=200: raise httpx.HTTPStatusError('Expected HTTP 200',request=r.request,response=r)
+        return r
     async def sync(self,client,bot):
         is_espn=self.get('source')=='ESPN'; table=self.calendar_table()
         if is_espn:
@@ -273,9 +322,9 @@ class LiveMatch:
         if not rows: raise ValueError('Пустой календарь; сохранён предыдущий')
         old={x['id']:x for x in self.rows()}; first=not old
         for x in rows:
-            prev=old.get(x['id']); fields=('date','clock','status','venue','home','away','competition')
+            prev=old.get(x['id']); fields=('date','clock','venue','home','away','competition')
             changes=[f'{k}: {prev[k]} → {x[k]}' for k in fields if prev and prev.get(k)!=x.get(k)]
-            if not first and (not prev or changes) and self.get('enabled')=='1' and self.get('thread'):
+            if not first and (not prev or changes) and (not x['ts'] or x['ts']>time.time()+7200) and self.get('enabled')=='1' and self.get('thread'):
                 await self.send(bot,self.get('thread'),('📅 FIXTURE UPDATED' if prev else '📅 NEW FIXTURE')+'\n'+x['home']+' vs '+x['away']+'\n'+x['competition']+'\n'+x['date']+' '+x['clock']+' (UK)\n'+'\n'.join(changes)+'\nSource: '+('ESPN' if is_espn else 'Chelsea Official'))
             self.e.run('INSERT OR REPLACE INTO '+table+' VALUES(?,?)',(x['id'],json.dumps(x)))
         self.last=f'Календарь: {len(rows)} матчей; '+datetime.now(timezone.utc).strftime('%H:%M:%S UTC')
@@ -312,36 +361,37 @@ class LiveMatch:
             self.e.run('INSERT OR REPLACE INTO live_sent VALUES(?,?,?,?)',(x['id'],source,k,rev))
         self.last=source+': '+str(len(events))+' events'
     async def live(self,client,bot,x):
-        source=self.get('source','Chelsea Official')
-        if source!='Chelsea Official': return await self.reserve_live(client,bot,x,source)
-        if x['url']==BASE: return
+        if x['url']==BASE or self.delivery.closed(x['id']): return
+        if x['status'].lower()=='postmatch' and not self.delivery.known(x['id']): return
         snap=snapshot((await self.fetch(client,x['url'])).text); ep=snap['endpoint']
         if not ep: return
-        d=(await self.fetch(client,ep)).json(); comments={str(v['id']):v for v in d.get('comments',[])}
-        # Retrieve older pages so phase and score reconstruction survive restarts.
-        for _ in range(20):
-            page=d.get('comments',[])
-            if not page: break
-            cursor=page[-1]['id']; d=(await self.fetch(client,ep+('&' if '?' in ep else '?')+'lastCommentId='+str(cursor))).json()
-            new={str(v['id']):v for v in d.get('comments',[])}
-            if not set(new)-set(comments): break
-            comments.update(new)
-        for event in official_events({'comments':list(comments.values())},snap):
-            if not allowed_event(event,self.get('detail','full')): continue
-            k,minute,title,body=event; msg=render(event,SOURCES[0],x['home']+' vs '+x['away'])
-            if not msg: continue
-            rev=hashlib.sha256(msg.encode()).hexdigest(); old=self.e.db.execute('SELECT revision FROM live_sent WHERE match_id=? AND source=? AND event_id=?',(x['id'],SOURCES[0],k)).fetchone()
-            if old and old[0]==rev: continue
-            r=self.e.db.execute('SELECT message_id FROM live_message_ids WHERE match_id=? AND event_id=?',(x['id'],k)).fetchone()
-            if r:
-                try: await bot.edit_message_text(chat_id=self.e.chat,message_id=r[0],text=msg[:3900])
-                except RetryAfter: raise
-                except Exception: logging.exception('Edit failed'); continue
-            else:
-                mid=await self.send(bot,self.get('thread'),msg); self.e.run('INSERT OR REPLACE INTO live_message_ids VALUES(?,?,?)',(x['id'],k,mid))
-            self.e.run('INSERT OR REPLACE INTO live_sent VALUES(?,?,?,?)',(x['id'],SOURCES[0],k,rev))
+        d=(await self.fetch(client,ep)).json(); latest={str(v['id']):v for v in d.get('comments',[])}
+        cached,last_full=self.comment_cache.get(x['id'],({},0))
+        # Most updates are on the newest page. Re-read older pages every 60s for late revisions.
+        if not cached or time.monotonic()-last_full>=60 or (cached and latest and not set(cached)&set(latest)):
+            comments=dict(latest); complete=False
+            for _ in range(20):
+                page=d.get('comments',[])
+                if not page: complete=True; break
+                cursor=page[-1]['id']; d=(await self.fetch(client,ep+('&' if '?' in ep else '?')+'lastCommentId='+str(cursor))).json()
+                new={str(v['id']):v for v in d.get('comments',[])}
+                if not set(new)-set(comments): complete=True; break
+                comments.update(new)
+            if not complete: comments={**cached,**comments}
+            last_full=time.monotonic()
+        else: comments={**cached,**latest}
+        self.comment_cache[x['id']]=(comments,last_full)
+        rows=list(comments.values()); events=official_events({'comments':rows},snap)
+        m=snap['match']; post=bool(m.get('isResult') or m.get('status')=='PostMatch')
+        # Only use a contemporaneous halftime snapshot, never final statistics as HT.
+        ht=next((e for e in events if 'HALF-TIME' in e[2] and 'EXTRA' not in e[2]),None)
+        if ht and not post and not any('SECOND HALF UNDERWAY' in e[2] for e in events):
+            stats=self.delivery.half_stats(snap)
+            if stats: events.append(('ht-stats','HT','📊 HALF-TIME STATISTICS','FACTS:\n'+ht[3][7:]+'\n'+stats))
+        self.delivery.ingest(x,events,media_map(rows,events),post,render,allowed_event)
+        self.last=f"Chelsea Official: {len(events)} событий | {'FT' if post else 'LIVE'} | "+datetime.now(timezone.utc).strftime('%H:%M:%S UTC')
     async def loop(self,bot):
-        async with httpx.AsyncClient(timeout=20,follow_redirects=True,headers={'User-Agent':'BLUECORE/1.0'}) as client:
+        async with httpx.AsyncClient(timeout=20,follow_redirects=False,headers={'User-Agent':'BLUECORE/1.8'}) as client:
             while True:
                 try:
                     now=time.time()
@@ -362,7 +412,18 @@ class LiveMatch:
                         code=exc.response.status_code; self.last='ESPN: HTTP '+str(code)
                         if code in (401,403,429) or 300<=code<400:
                             retry=exc.response.headers.get('Retry-After',''); self.espn_block_until=time.time()+max(900,int(retry) if retry.isdigit() else 0); self.last+='; пауза запросов минимум 15 мин.'
-                    logging.exception('Live match check failed'); self.nextcal=max(self.nextcal,time.time()+60); await asyncio.sleep(30)
+                    logging.warning('Live match check failed: %s',type(exc).__name__); self.delivery.log('POLL_ERROR','',type(exc).__name__)
+                    delay=30
+                    if isinstance(exc,httpx.HTTPStatusError):
+                        code=exc.response.status_code
+                        self.last=f'Chelsea HTTP {code}'
+                        if code in (202,401,403,429) or 300<=code<400:
+                            from email.utils import parsedate_to_datetime
+                            retry=exc.response.headers.get('Retry-After','')
+                            try: seconds=int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp()-time.time()
+                            except (ValueError,TypeError,OverflowError): seconds=0
+                            delay=max(900,seconds)
+                    self.nextcal=max(self.nextcal,time.time()+60); await asyncio.sleep(delay)
                 try: await asyncio.wait_for(self.wake.wait(),timeout=int(self.get('interval','15')))
                 except asyncio.TimeoutError: pass
                 self.wake.clear()
@@ -394,7 +455,7 @@ class LiveMatch:
         row=self.e.db.execute('SELECT source,match,mode,started,status FROM test_reports WHERE id=?',(rid,)).fetchone()
         messages=[r[0] for r in self.e.db.execute('SELECT body FROM test_report_messages WHERE report_id=? ORDER BY seq',(rid,))]
         source,match,mode,started,status=row
-        text=f'BLUECORE Match Centre v1.7.1 Commentary Preview\nSource: {source}\nMatch: {match}\nMode: {mode}\nStarted (UTC): {started}\nStatus: {status}\nMessages: {len(messages)}\n\n'+'\n\n'+('\n\n'+'-'*50+'\n\n').join(messages)
+        text=f'BLUECORE Match Centre v1.8 Official Stability\nSource: {source}\nMatch: {match}\nMode: {mode}\nStarted (UTC): {started}\nStatus: {status}\nMessages: {len(messages)}\n\n'+'\n\n'+('\n\n'+'-'*50+'\n\n').join(messages)
         return text.encode('utf-8-sig')
     async def export_reports(self,q,c,a):
         import io,zipfile
@@ -417,6 +478,11 @@ class LiveMatch:
         await c.bot.send_document(chat_id=self.e.admin,document=io.BytesIO(data),filename=name)
     async def panel(self,q,c):
         a=q.data
+        if a=='live_journal':
+            from telegram import InputFile
+            await q.message.reply_document(InputFile(self.delivery.export(),filename='Chelsea_LIVE_report.zip')); return
+        if a in ('live_pick','live_espnfeed','live_flashid','live_deep_probe','live_probe') or a.startswith('live_choose'):
+            await q.message.reply_text('Этот бот работает только с Chelsea Official. ESPN — отдельный бот.'); return
         if a=='live_exports' or a.startswith('live_report_'): return await self.export_reports(q,c,a)
         if a=='live_detail':
             await q.message.reply_text('Выберите детализацию LIVE и новых тестов:',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(('✓ ' if self.get('detail','full')==k else '')+v,callback_data='live_mode_'+k)] for k,v in MODES.items()])); return
@@ -516,6 +582,8 @@ class LiveMatch:
         try:
             v=int(u.message.text); assert v>0 and (a!='live_interval' or 10<=v<=300)
         except (ValueError,AssertionError): await u.message.reply_text('Некорректное число. Откройте настройку снова.'); return
+        if a=='live_thread' and str(v)!=self.get('thread') and (self.get('enabled')=='1' or self.delivery.has_open()):
+            await u.message.reply_text('Меняйте тему LIVE только между матчами при выключенном LIVE.'); return
         if a in ('live_thread','live_testthread') and str(v)==self.get('testthread' if a=='live_thread' else 'thread'):
             await u.message.reply_text('Темы LIVE и тестов должны различаться.'); return
         self.set(a[5:],v); await u.message.reply_text(self.status(),reply_markup=self.menu())
